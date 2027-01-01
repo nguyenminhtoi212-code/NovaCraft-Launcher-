@@ -1,0 +1,161 @@
+name: Build libnovacraft_rust_mem.so
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_to_repo:
+        description: "Commit libnovacraft_rust_mem.so back into app/src/main/jniLibs/arm64-v8a/"
+        required: false
+        type: boolean
+        default: true
+  push:
+    branches: [main, master]
+    paths:
+      - "Cargo.toml"
+      - ".cargo/config.toml"
+      - "rust-toolchain.toml"
+      - "rust/mem_saver/**"
+      - "scripts/build-rust-mem.sh"
+      - "horizon-engine.properties"
+      - ".github/workflows/build-rust-mem.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - ".cargo/config.toml"
+      - "rust-toolchain.toml"
+      - "rust/mem_saver/**"
+      - "scripts/build-rust-mem.sh"
+      - ".github/workflows/build-rust-mem.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-rust-mem-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-so:
+    name: Compile Android arm64-v8a (.so)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Ensure Android NDK is available
+        id: ndk
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          REQ_NDK="$(grep -E '^[[:space:]]*ndk[[:space:]]*=' horizon-engine.properties | tail -n1 | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//' | tr -d '\r' || true)"
+          REQ_NDK="${REQ_NDK:-28.2.13676358}"
+
+          find_clang() {
+            local candidate
+            for candidate in \
+              "${ANDROID_NDK_HOME:-}" \
+              "${ANDROID_NDK_ROOT:-}" \
+              "${ANDROID_NDK_LATEST_HOME:-}" \
+              "$SDK_ROOT/ndk/$REQ_NDK" \
+              $(ls -1d "$SDK_ROOT/ndk/"* 2>/dev/null | sort -Vr || true); do
+              if [ -n "$candidate" ] && [ -x "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" ]; then
+                echo "$candidate"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          NDK_DIR="$(find_clang || true)"
+          if [ -z "$NDK_DIR" ]; then
+            echo "Installing Android NDK $REQ_NDK via sdkmanager..."
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$REQ_NDK" >/dev/null
+            NDK_DIR="$SDK_ROOT/ndk/$REQ_NDK"
+          fi
+
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ndk_dir=$NDK_DIR" >> "$GITHUB_OUTPUT"
+          echo "Using NDK: $NDK_DIR"
+
+      - name: Test and build libnovacraft_rust_mem.so
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build-rust-mem.sh
+          bash scripts/build-rust-mem.sh --require --test
+
+      - name: Verify .so and write summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          SO="app/src/main/jniLibs/arm64-v8a/libnovacraft_rust_mem.so"
+          test -f "$SO"
+          SIZE_BYTES="$(wc -c < "$SO" | tr -d ' ')"
+          SHA256="$(sha256sum "$SO" | awk '{print $1}')"
+          mkdir -p dist-rust-mem
+          cp "$SO" dist-rust-mem/libnovacraft_rust_mem.so
+          echo "$SHA256  libnovacraft_rust_mem.so" > dist-rust-mem/libnovacraft_rust_mem.so.sha256
+
+          NM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          JNI_SYMS="$("$NM_BIN" -D --defined-only "$SO" | grep 'Java_com_aistudio_novacraft_launcher_core_utils_RustMemoryBridge_' | awk '{print $3}' || true)"
+          JNI_COUNT="$(printf '%s\n' "$JNI_SYMS" | sed '/^$/d' | wc -l | tr -d ' ')"
+
+          HSO="app/src/main/jniLibs/arm64-v8a/libhorizon_android.so"
+          HDATA="app/src/main/assets/engine-data.zip"
+          HSO_STATUS="MISSING"
+          [ -f "$HSO" ] && HSO_STATUS="$(wc -c < "$HSO" | tr -d ' ') bytes"
+          HDATA_STATUS="MISSING"
+          [ -f "$HDATA" ] && HDATA_STATUS="$(wc -c < "$HDATA" | tr -d ' ') bytes"
+
+          {
+            echo "### libnovacraft_rust_mem.so built successfully"
+            echo ""
+            echo "- **Output path:** \`$SO\`"
+            echo "- **Size:** \`$SIZE_BYTES\` bytes"
+            echo "- **SHA-256:** \`$SHA256\`"
+            echo "- **Exported JNI symbols:** \`$JNI_COUNT\`"
+            echo "- **Companion \`libhorizon_android.so\`:** \`$HSO_STATUS\`"
+            echo "- **Companion \`engine-data.zip\`:** \`$HDATA_STATUS\`"
+            echo ""
+            echo "<details><summary>JNI exports</summary>"
+            echo ""
+            echo '```text'
+            printf '%s\n' "$JNI_SYMS"
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Built $SO ($SIZE_BYTES bytes, $JNI_COUNT JNI symbols)"
+
+      - name: Upload libnovacraft_rust_mem.so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: novacraft-rust-mem-arm64-v8a
+          path: dist-rust-mem/*
+          retention-days: 90
+
+      - name: Commit libnovacraft_rust_mem.so to repository
+        if: github.event_name != 'pull_request' && (github.event_name == 'push' || inputs.commit_to_repo == true)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SO="app/src/main/jniLibs/arm64-v8a/libnovacraft_rust_mem.so"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f "$SO"
+          if git diff --cached --quiet; then
+            echo "No changes to $SO; already up to date."
+          else
+            git commit -m "build(rust): update libnovacraft_rust_mem.so (arm64-v8a) [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            echo "Committed and pushed $SO to ${GITHUB_REF_NAME}."
+          fi

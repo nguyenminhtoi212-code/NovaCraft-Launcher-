@@ -1,0 +1,581 @@
+name: Build Horizon Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "auto = tự chọn (source -> restore_backup -> verify_bundled -> apk_config_only), source = biên dịch từ mã nguồn Rust, restore_backup = khôi phục từ backups/horizon, verify_bundled = kiểm tra bản trong APK"
+        type: choice
+        options: [auto, source, restore_backup, verify_bundled]
+        default: auto
+      source_repo:
+        description: "URL repo mã nguồn Horizon (https://...). Để trống = đọc từ app/src/main/assets/horizon-engine.properties"
+        type: string
+        required: false
+        default: ""
+      commit:
+        description: "Commit 40 ký tự hex. Để trống = đọc từ app/src/main/assets/horizon-engine.properties"
+        type: string
+        required: false
+        default: ""
+      profile:
+        description: "Profile biên dịch Rust (from_apk = đọc từ cấu hình trong APK)"
+        type: choice
+        options: [from_apk, release, fast]
+        default: from_apk
+      size_opt:
+        description: "Tối ưu dung lượng Rust (from_apk = đọc từ cấu hình trong APK)"
+        type: choice
+        options: [from_apk, s, z, off]
+        default: from_apk
+      arm32:
+        description: "Biên dịch thêm bản thử nghiệm armeabi-v7a (32-bit)"
+        type: boolean
+        default: false
+      force:
+        description: "Ép biên dịch lại dù Release cùng tag đã tồn tại"
+        type: boolean
+        default: false
+      publish:
+        description: "Đăng kết quả lên GitHub Releases (yêu cầu quyền contents:write)"
+        type: boolean
+        default: false
+      strict:
+        description: "Bật chế độ nghiêm ngặt (mặc định tắt để tránh báo lỗi đỏ khi thiếu nguồn/backup)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: horizon-engine
+  cancel-in-progress: false
+
+env:
+  APK_CONFIG_PATH: app/src/main/assets/horizon-engine.properties
+  FALLBACK_CONFIG_PATH: horizon-engine.properties
+  APK_DATA_PATH: app/src/main/assets/engine-data.zip
+  APK_SO_PATH: app/src/main/jniLibs/arm64-v8a/libhorizon_android.so
+  BACKUP_GZ_PATH: backups/horizon/libhorizon_android.so.gz
+  BACKUP_SHA_PATH: backups/horizon/libhorizon_android.so.sha256
+  HORIZON_TELEMETRY_URL: "off"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: "never"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+
+jobs:
+  inspect:
+    name: Inspect APK config & resolve pipeline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      resolved_mode: ${{ steps.plan.outputs.resolved_mode }}
+      config_file: ${{ steps.plan.outputs.config_file }}
+      source_repo: ${{ steps.plan.outputs.source_repo }}
+      commit: ${{ steps.plan.outputs.commit }}
+      profile: ${{ steps.plan.outputs.profile }}
+      size_opt: ${{ steps.plan.outputs.size_opt }}
+      patch_set: ${{ steps.plan.outputs.patch_set }}
+      arm32: ${{ steps.plan.outputs.arm32 }}
+      force: ${{ steps.plan.outputs.force }}
+      publish: ${{ steps.plan.outputs.publish }}
+      strict: ${{ steps.plan.outputs.strict }}
+      tag: ${{ steps.plan.outputs.tag }}
+      ndk_version: ${{ steps.plan.outputs.ndk_version }}
+      data_status: ${{ steps.plan.outputs.data_status }}
+      data_bytes: ${{ steps.plan.outputs.data_bytes }}
+      data_sha: ${{ steps.plan.outputs.data_sha }}
+      note: ${{ steps.plan.outputs.note }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read APK config and resolve mode safely
+        id: plan
+        shell: bash
+        env:
+          IN_MODE: ${{ inputs.mode }}
+          IN_REPO: ${{ inputs.source_repo }}
+          IN_COMMIT: ${{ inputs.commit }}
+          IN_PROFILE: ${{ inputs.profile }}
+          IN_SIZE_OPT: ${{ inputs.size_opt }}
+          IN_ARM32: ${{ inputs.arm32 }}
+          IN_FORCE: ${{ inputs.force }}
+          IN_PUBLISH: ${{ inputs.publish }}
+          IN_STRICT: ${{ inputs.strict }}
+        run: |
+          set -euo pipefail
+
+          # Ưu tiên tuyệt đối tệp cấu hình đóng gói bên trong APK (assets/horizon-engine.properties)
+          CONFIG_FILE=""
+          if [ -f "$APK_CONFIG_PATH" ]; then
+            CONFIG_FILE="$APK_CONFIG_PATH"
+          elif [ -f "$FALLBACK_CONFIG_PATH" ]; then
+            CONFIG_FILE="$FALLBACK_CONFIG_PATH"
+          fi
+
+          prop_from() {
+            local file="$1"
+            local key="$2"
+            [ -f "$file" ] || return 0
+            { tr -d '\r' < "$file" | grep -E "^[[:space:]]*${key}[[:space:]]*=" || true; } \
+              | tail -n 1 | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//'
+          }
+
+          prop() {
+            local key="$1"
+            local val=""
+            if [ -n "$CONFIG_FILE" ]; then
+              val="$(prop_from "$CONFIG_FILE" "$key")"
+            fi
+            if [ -z "$val" ] && [ "$CONFIG_FILE" != "$FALLBACK_CONFIG_PATH" ] && [ -f "$FALLBACK_CONFIG_PATH" ]; then
+              val="$(prop_from "$FALLBACK_CONFIG_PATH" "$key")"
+            fi
+            printf '%s' "$val"
+          }
+
+          sanitize_bool() {
+            case "$(printf '%s' "${1:-false}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')" in
+              true | 1 | yes | on) echo "true" ;;
+              *) echo "false" ;;
+            esac
+          }
+
+          STRICT="$(sanitize_bool "${IN_STRICT:-false}")"
+          FORCE="$(sanitize_bool "${IN_FORCE:-false}")"
+          PUBLISH="$(sanitize_bool "${IN_PUBLISH:-false}")"
+          if [ "$(sanitize_bool "${IN_ARM32:-false}")" = "true" ]; then ARM32="on"; else ARM32="off"; fi
+
+          # Kiểm tra cú pháp các script nếu có (không làm gãy luồng khi chưa bật strict)
+          SCRIPT_OK=true
+          for s in scripts/build-horizon-engine.sh scripts/package-horizon-engine.sh scripts/restore-horizon-engine.sh scripts/fetch-horizon-engine.sh; do
+            if [ -f "$s" ]; then
+              if ! bash -n "$s"; then
+                SCRIPT_OK=false
+                echo "::notice::Syntax check failed for $s"
+                if [ "$STRICT" = "true" ]; then
+                  echo "::error::Invalid shell syntax in $s"
+                  exit 1
+                fi
+              fi
+            fi
+          done
+
+          REPO="$(printf '%s' "${IN_REPO:-$(prop source_repo)}" | tr -d '[:space:]')"
+          COMMIT="$(printf '%s' "${IN_COMMIT:-$(prop commit)}" | tr 'A-F' 'a-f' | tr -d '[:space:]')"
+          if [ -z "${IN_PROFILE:-}" ] || [ "${IN_PROFILE:-}" = "from_apk" ]; then
+            PROFILE_RAW="$(prop profile)"
+          else
+            PROFILE_RAW="$IN_PROFILE"
+          fi
+          PROFILE="$(printf '%s' "${PROFILE_RAW:-release}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+          if [ -z "${IN_SIZE_OPT:-}" ] || [ "${IN_SIZE_OPT:-}" = "from_apk" ]; then
+            SIZE_RAW="$(prop size_opt)"
+          else
+            SIZE_RAW="$IN_SIZE_OPT"
+          fi
+          SIZE_OPT="$(printf '%s' "${SIZE_RAW:-s}" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+          PATCH_SET="$(printf '%s' "$(prop patch_set)" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+          NDK_VER="$(prop ndk)"
+          NDK_VER="${NDK_VER:-28.2.13676358}"
+          REQ_MODE="${IN_MODE:-auto}"
+
+          case "$PROFILE" in
+            release | fast) ;;
+            *) PROFILE="release" ;;
+          esac
+          case "$SIZE_OPT" in
+            s | z | off) ;;
+            *) SIZE_OPT="s" ;;
+          esac
+
+          # Kiểm tra tính toàn vẹn tệp engine-data.zip bên trong APK
+          DATA_STATUS="MISSING"
+          DATA_BYTES="0"
+          DATA_SHA="n/a"
+          if [ -f "$APK_DATA_PATH" ] && [ -s "$APK_DATA_PATH" ]; then
+            DATA_BYTES="$(wc -c < "$APK_DATA_PATH" | tr -d '[:space:]')"
+            DATA_SHA="$(sha256sum "$APK_DATA_PATH" | awk '{print $1}')"
+            if command -v unzip >/dev/null 2>&1; then
+              if unzip -tq "$APK_DATA_PATH" >/dev/null 2>&1; then
+                DATA_STATUS="VALID"
+              else
+                DATA_STATUS="CORRUPT"
+              fi
+            elif command -v python3 >/dev/null 2>&1; then
+              if python3 -c "import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); sys.exit(0 if z.testzip() is None else 1)" "$APK_DATA_PATH" >/dev/null 2>&1; then
+                DATA_STATUS="VALID"
+              else
+                DATA_STATUS="CORRUPT"
+              fi
+            else
+              DATA_STATUS="PRESENT"
+            fi
+          fi
+
+          HAS_BUILD_SCRIPT=false
+          HAS_RESTORE_SCRIPT=false
+          HAS_BACKUP=false
+          HAS_BUNDLED_SO=false
+          HAS_VALID_SOURCE=false
+          HAS_VALID_PATCH=true
+
+          if [ -f scripts/build-horizon-engine.sh ] && [ "$SCRIPT_OK" = "true" ]; then HAS_BUILD_SCRIPT=true; fi
+          if [ -f scripts/restore-horizon-engine.sh ]; then HAS_RESTORE_SCRIPT=true; fi
+          if [ -f "$BACKUP_GZ_PATH" ] && [ -s "$BACKUP_GZ_PATH" ] && [ -f "$BACKUP_SHA_PATH" ] && [ -s "$BACKUP_SHA_PATH" ]; then
+            HAS_BACKUP=true
+          fi
+          if [ -f "$APK_SO_PATH" ] && [ -s "$APK_SO_PATH" ]; then HAS_BUNDLED_SO=true; fi
+          if [ -n "$REPO" ] && [[ "$REPO" == https://* ]] && [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            HAS_VALID_SOURCE=true
+          fi
+          if [ -n "$PATCH_SET" ]; then
+            shopt -s nullglob
+            pdiffs=("third_party/horizon-patches/$PATCH_SET"/*.diff)
+            shopt -u nullglob
+            if [ "${#pdiffs[@]}" -eq 0 ]; then HAS_VALID_PATCH=false; fi
+          fi
+
+          RESOLVED_MODE="apk_config_only"
+          TAG=""
+          NOTE=""
+
+          fail_or_fallback() {
+            local msg="$1"
+            NOTE="$msg"
+            if [ "$STRICT" = "true" ]; then
+              echo "::error::$msg"
+              exit 1
+            fi
+            echo "::notice::$msg -> switching safely to apk_config_only"
+            RESOLVED_MODE="apk_config_only"
+          }
+
+          case "$REQ_MODE" in
+            source)
+              if [ "$HAS_BUILD_SCRIPT" != "true" ]; then
+                fail_or_fallback "scripts/build-horizon-engine.sh is unavailable or invalid."
+              elif [ "$HAS_VALID_SOURCE" != "true" ]; then
+                fail_or_fallback "Source build requires valid https:// source_repo= and 40-hex commit= in ${CONFIG_FILE:-APK config}."
+              elif [ "$HAS_VALID_PATCH" != "true" ]; then
+                fail_or_fallback "patch_set='$PATCH_SET' has no .diff files under third_party/horizon-patches/$PATCH_SET/."
+              else
+                RESOLVED_MODE="source"
+              fi
+              ;;
+            restore_backup)
+              if [ "$HAS_RESTORE_SCRIPT" != "true" ]; then
+                fail_or_fallback "scripts/restore-horizon-engine.sh is missing."
+              elif [ "$HAS_BACKUP" != "true" ]; then
+                fail_or_fallback "Backup files ($BACKUP_GZ_PATH / $BACKUP_SHA_PATH) are not present."
+              else
+                RESOLVED_MODE="restore_backup"
+              fi
+              ;;
+            verify_bundled)
+              if [ "$HAS_BUNDLED_SO" = "true" ]; then
+                RESOLVED_MODE="verify_bundled"
+              else
+                fail_or_fallback "$APK_SO_PATH is not bundled yet."
+              fi
+              ;;
+            auto | *)
+              if [ "$HAS_BUILD_SCRIPT" = "true" ] && [ "$HAS_VALID_SOURCE" = "true" ] && [ "$HAS_VALID_PATCH" = "true" ]; then
+                RESOLVED_MODE="source"
+              elif [ "$HAS_RESTORE_SCRIPT" = "true" ] && [ "$HAS_BACKUP" = "true" ]; then
+                RESOLVED_MODE="restore_backup"
+              elif [ "$HAS_BUNDLED_SO" = "true" ]; then
+                RESOLVED_MODE="verify_bundled"
+              else
+                RESOLVED_MODE="apk_config_only"
+                if [ -n "$REPO" ] || [ -n "$COMMIT" ]; then
+                  NOTE="APK config found (${CONFIG_FILE:-none}), waiting for valid https:// source_repo= + 40-hex commit=, backup archive, or bundled .so."
+                else
+                  NOTE="APK config verified (${CONFIG_FILE:-none}). No external source repo or backup archive configured."
+                fi
+              fi
+              ;;
+          esac
+
+          if [ "$RESOLVED_MODE" = "source" ]; then
+            if ! TAG="$(HORIZON_ENGINE_CONFIG="${CONFIG_FILE:-$APK_CONFIG_PATH}" \
+                        HORIZON_ENGINE_SOURCE_REPO="$REPO" \
+                        HORIZON_ENGINE_COMMIT="$COMMIT" \
+                        HORIZON_ENGINE_PROFILE="$PROFILE" \
+                        HORIZON_ENGINE_PATCH_SET="$PATCH_SET" \
+                        bash scripts/build-horizon-engine.sh --print-tag)"; then
+              fail_or_fallback "Could not compute Release tag from ${CONFIG_FILE:-APK config}."
+              TAG=""
+            fi
+          fi
+
+          # Lưu bản snapshot nhỏ gọn của cấu hình APK để tải về kiểm tra khi chạy apk_config_only
+          mkdir -p dist-apk-config
+          if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ]; then
+            cp "$CONFIG_FILE" dist-apk-config/horizon-engine.properties
+          fi
+          {
+            echo "resolved_mode=$RESOLVED_MODE"
+            echo "config_file=${CONFIG_FILE:-missing}"
+            echo "source_repo=$REPO"
+            echo "commit=$COMMIT"
+            echo "profile=$PROFILE"
+            echo "size_opt=$SIZE_OPT"
+            echo "patch_set=$PATCH_SET"
+            echo "ndk_version=$NDK_VER"
+            echo "engine_data_status=$DATA_STATUS"
+            echo "engine_data_bytes=$DATA_BYTES"
+            echo "engine_data_sha256=$DATA_SHA"
+            echo "bundled_so_present=$HAS_BUNDLED_SO"
+            echo "backup_present=$HAS_BACKUP"
+          } > dist-apk-config/horizon-apk-status.txt
+
+          {
+            echo "resolved_mode=$RESOLVED_MODE"
+            echo "config_file=${CONFIG_FILE:-missing}"
+            echo "source_repo=$REPO"
+            echo "commit=$COMMIT"
+            echo "profile=$PROFILE"
+            echo "size_opt=$SIZE_OPT"
+            echo "patch_set=$PATCH_SET"
+            echo "arm32=$ARM32"
+            echo "force=$FORCE"
+            echo "publish=$PUBLISH"
+            echo "strict=$STRICT"
+            echo "tag=$TAG"
+            echo "ndk_version=$NDK_VER"
+            echo "data_status=$DATA_STATUS"
+            echo "data_bytes=$DATA_BYTES"
+            echo "data_sha=$DATA_SHA"
+            echo "note=$NOTE"
+          } >> "$GITHUB_OUTPUT"
+
+          DATA_MIB="$(awk -v b="$DATA_BYTES" 'BEGIN { printf "%.2f", b / 1048576 }')"
+          {
+            echo "### Horizon Engine · APK Config Plan"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Config source (inside APK) | \`${CONFIG_FILE:-<missing>}\` |"
+            echo "| Resolved mode | \`$RESOLVED_MODE\` |"
+            echo "| Source repo | \`${REPO:-<not set>}\` |"
+            echo "| Commit | \`${COMMIT:-<not set>}\` |"
+            echo "| Profile / Size opt | \`$PROFILE\` / \`$SIZE_OPT\` |"
+            echo "| Patch set | \`${PATCH_SET:-<none>}\` |"
+            echo "| NDK version | \`$NDK_VER\` |"
+            echo "| \`assets/engine-data.zip\` | \`$DATA_STATUS\` (\`${DATA_MIB} MiB\`) |"
+            echo "| Bundled \`libhorizon_android.so\` | \`$HAS_BUNDLED_SO\` |"
+            echo "| Backup archive | \`$HAS_BACKUP\` |"
+            echo "| Strict mode | \`$STRICT\` |"
+            if [ -n "$TAG" ]; then echo "| Release tag | \`$TAG\` |"; fi
+            if [ -n "$NOTE" ]; then
+              echo ""
+              echo "> **Status:** $NOTE"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK config inspection snapshot
+        if: steps.plan.outputs.resolved_mode == 'apk_config_only'
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-apk-config-snapshot
+          path: dist-apk-config/*
+          compression-level: 9
+          if-no-files-found: ignore
+          retention-days: 14
+
+  verify-or-restore:
+    name: Verify or restore APK engine binary
+    needs: inspect
+    if: needs.inspect.outputs.resolved_mode == 'restore_backup' || needs.inspect.outputs.resolved_mode == 'verify_bundled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore from backup if needed
+        if: needs.inspect.outputs.resolved_mode == 'restore_backup'
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/restore-horizon-engine.sh
+          bash scripts/restore-horizon-engine.sh
+
+      - name: Verify, compact, and package APK engine files
+        id: pkg
+        shell: bash
+        env:
+          REQ_MODE: ${{ needs.inspect.outputs.resolved_mode }}
+          REQ_NDK: ${{ needs.inspect.outputs.ndk_version }}
+          CONFIG_FILE: ${{ needs.inspect.outputs.config_file }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-horizon
+          if [ ! -s "$APK_SO_PATH" ]; then
+            echo "::notice::Engine binary $APK_SO_PATH was not found after step ($REQ_MODE)."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RAW_BYTES="$(wc -c < "$APK_SO_PATH" | tr -d '[:space:]')"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          STRIP_BIN="$SDK_ROOT/ndk/$REQ_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          if [ -x "$STRIP_BIN" ]; then
+            "$STRIP_BIN" --strip-unneeded --remove-section=.comment "$APK_SO_PATH" >/dev/null 2>&1 || true
+          fi
+
+          SIZE_BYTES="$(wc -c < "$APK_SO_PATH" | tr -d '[:space:]')"
+          SIZE_MIB="$(awk -v b="$SIZE_BYTES" 'BEGIN { printf "%.2f", b / 1048576 }')"
+          SAVED_BYTES=$((RAW_BYTES - SIZE_BYTES))
+          GZ_BYTES="$(gzip -9 -c "$APK_SO_PATH" | wc -c | tr -d '[:space:]')"
+          GZ_MIB="$(awk -v b="$GZ_BYTES" 'BEGIN { printf "%.2f", b / 1048576 }')"
+          SHA="$(sha256sum "$APK_SO_PATH" | awk '{print $1}')"
+
+          cp "$APK_SO_PATH" dist-horizon/libhorizon_android.so
+          echo "$SHA  libhorizon_android.so" > dist-horizon/libhorizon_android.so.sha256
+          if [ -f "$APK_DATA_PATH" ] && [ -s "$APK_DATA_PATH" ]; then
+            cp "$APK_DATA_PATH" dist-horizon/engine-data.zip
+          fi
+          if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ]; then
+            cp "$CONFIG_FILE" dist-horizon/horizon-engine.properties
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Horizon Engine Verified ($REQ_MODE)"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| Binary size | \`${SIZE_MIB} MiB\` (\`${SIZE_BYTES}\` B, saved \`${SAVED_BYTES}\` B) |"
+            echo "| Compressed (gzip -9) | \`${GZ_MIB} MiB\` |"
+            echo "| SHA-256 | \`${SHA}\` |"
+            echo "| Config file | \`${CONFIG_FILE:-<none>}\` |"
+            echo "| \`engine-data.zip\` | \`$([ -f "$APK_DATA_PATH" ] && echo PRESENT || echo MISSING)\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified Horizon engine artifact
+        if: steps.pkg.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-engine-arm64-v8a-verified
+          path: dist-horizon/*
+          compression-level: 9
+          if-no-files-found: ignore
+          retention-days: 30
+
+  build-source:
+    name: Build Horizon engine from Rust source
+    needs: inspect
+    if: needs.inspect.outputs.resolved_mode == 'source'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    continue-on-error: ${{ needs.inspect.outputs.strict != 'true' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Prepare runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK_DIR="/mnt/horizon-engine"
+          if command -v sudo >/dev/null 2>&1; then
+            for d in /usr/share/dotnet /opt/ghc /usr/local/share/boost; do
+              if [ -d "$d" ]; then sudo rm -rf "$d" >/dev/null 2>&1 || true; fi
+            done
+            if [ -d /mnt ]; then
+              sudo mkdir -p "$WORK_DIR" || true
+              sudo chown "$USER" "$WORK_DIR" || true
+            fi
+          fi
+          if [ ! -d "$WORK_DIR" ] || [ ! -w "$WORK_DIR" ]; then
+            WORK_DIR="${RUNNER_TEMP:-/tmp}/horizon-engine"
+            mkdir -p "$WORK_DIR"
+          fi
+          echo "HORIZON_WORK_DIR=$WORK_DIR" >> "$GITHUB_ENV"
+          df -h / "$WORK_DIR" || true
+
+      - name: Compile Horizon engine using APK config
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HORIZON_ENGINE_CONFIG: ${{ needs.inspect.outputs.config_file }}
+          HORIZON_ENGINE_SOURCE_REPO: ${{ needs.inspect.outputs.source_repo }}
+          HORIZON_ENGINE_COMMIT: ${{ needs.inspect.outputs.commit }}
+          HORIZON_ENGINE_PROFILE: ${{ needs.inspect.outputs.profile }}
+          HORIZON_ENGINE_SIZE_OPT: ${{ needs.inspect.outputs.size_opt }}
+          HORIZON_ENGINE_PATCH_SET: ${{ needs.inspect.outputs.patch_set }}
+          HORIZON_ENGINE_ARM32: ${{ needs.inspect.outputs.arm32 }}
+          HORIZON_ENGINE_FORCE: ${{ needs.inspect.outputs.force }}
+          DO_PUBLISH: ${{ needs.inspect.outputs.publish }}
+        run: |
+          set -euo pipefail
+          export HORIZON_ENGINE_WORK="${HORIZON_WORK_DIR:-${RUNNER_TEMP:-/tmp}/horizon-engine}"
+          chmod +x scripts/build-horizon-engine.sh
+          if [ -f scripts/package-horizon-engine.sh ]; then chmod +x scripts/package-horizon-engine.sh; fi
+          ARGS=()
+          if [ "$DO_PUBLISH" = "true" ]; then ARGS+=(--publish); fi
+          if [ "$HORIZON_ENGINE_FORCE" = "true" ]; then ARGS+=(--force); fi
+          bash scripts/build-horizon-engine.sh ${ARGS[@]+"${ARGS[@]}"}
+
+      - name: Collect compiled Horizon bundles and logs
+        id: outcheck
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK_DIR="${HORIZON_WORK_DIR:-${RUNNER_TEMP:-/tmp}/horizon-engine}"
+          shopt -s nullglob
+          zips=("$WORK_DIR/out"/*.zip)
+          shopt -u nullglob
+          if [ "${#zips[@]}" -gt 0 ]; then
+            echo "has_outputs=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Compiled Horizon bundles"
+              echo ""
+              echo "| File | Size |"
+              echo "| --- | --- |"
+              for z in "${zips[@]}"; do
+                B="$(wc -c < "$z" | tr -d '[:space:]')"
+                M="$(awk -v b="$B" 'BEGIN { printf "%.2f", b / 1048576 }')"
+                echo "| \`$(basename "$z")\` | \`${M} MiB\` (\`${B}\` B) |"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "has_outputs=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d "$WORK_DIR/logs" ]; then
+            echo "has_logs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_logs=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload compiled Horizon bundles
+        if: always() && steps.outcheck.outputs.has_outputs == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-engine-bundles
+          path: |
+            ${{ env.HORIZON_WORK_DIR }}/out/*.zip
+            ${{ env.HORIZON_WORK_DIR }}/out/*.sha256
+          compression-level: 9
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload build logs
+        if: always() && steps.outcheck.outputs.has_logs == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-engine-logs
+          path: ${{ env.HORIZON_WORK_DIR }}/logs/*
+          compression-level: 9
+          if-no-files-found: ignore
+          retention-days: 7

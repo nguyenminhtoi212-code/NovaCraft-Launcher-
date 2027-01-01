@@ -1,0 +1,650 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Loại APK cần build"
+        type: choice
+        options: [release, debug, productionRelease]
+        default: release
+      horizon_mode:
+        description: "Chế độ libhorizon_android.so (auto = tự động tìm & đóng gói vào APK, backup = khôi phục từ backups/horizon, source = build từ mã nguồn)"
+        type: choice
+        options: [auto, backup, source]
+        default: auto
+      horizon_size_opt:
+        description: "Tối ưu dung lượng Rust khi build Horizon từ mã nguồn"
+        type: choice
+        options: [s, z, off]
+        default: s
+      publish_mode:
+        description: "Xuất bản APK sau khi build"
+        type: choice
+        options: [artifact, prerelease, release]
+        default: artifact
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "backups/**"
+      - "LICENSE"
+      - ".github/workflows/build-horizon-engine.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: "never"
+  GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.warning.mode=none"
+
+jobs:
+  prepare:
+    name: Prepare build plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      build_type: ${{ steps.plan.outputs.build_type }}
+      gradle_task: ${{ steps.plan.outputs.gradle_task }}
+      horizon_mode: ${{ steps.plan.outputs.horizon_mode }}
+      horizon_size_opt: ${{ steps.plan.outputs.horizon_size_opt }}
+      build_horizon: ${{ steps.plan.outputs.build_horizon }}
+      publish_mode: ${{ steps.plan.outputs.publish_mode }}
+      ndk_version: ${{ steps.plan.outputs.ndk_version }}
+      horizon_tag: ${{ steps.plan.outputs.horizon_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build configuration
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IN_BUILD_TYPE: ${{ inputs.build_type }}
+          IN_HORIZON_MODE: ${{ inputs.horizon_mode }}
+          IN_HORIZON_SIZE_OPT: ${{ inputs.horizon_size_opt }}
+          IN_PUBLISH_MODE: ${{ inputs.publish_mode }}
+        run: |
+          set -euo pipefail
+
+          APK_CFG="app/src/main/assets/horizon-engine.properties"
+          ROOT_CFG="horizon-engine.properties"
+          prop_from() {
+            local file="$1"
+            local key="$2"
+            [ -f "$file" ] || return 0
+            { tr -d '\r' < "$file" | grep -E "^[[:space:]]*${key}[[:space:]]*=" || true; } \
+              | tail -n 1 | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]+$//'
+          }
+          prop() {
+            local key="$1"
+            local val=""
+            if [ -f "$APK_CFG" ]; then val="$(prop_from "$APK_CFG" "$key")"; fi
+            if [ -z "$val" ] && [ -f "$ROOT_CFG" ]; then val="$(prop_from "$ROOT_CFG" "$key")"; fi
+            printf '%s' "$val"
+          }
+
+          VER="2.3.0"
+          if [ -f VERSION ]; then
+            RAW_VER="$(tr -d '[:space:]' < VERSION)"
+            if [ -n "$RAW_VER" ]; then VER="$RAW_VER"; fi
+          fi
+
+          BUILD_TYPE="${IN_BUILD_TYPE:-release}"
+          case "$BUILD_TYPE" in
+            release) GRADLE_TASK=":app:assembleRelease" ;;
+            debug) GRADLE_TASK=":app:assembleDebug" ;;
+            productionRelease) GRADLE_TASK=":app:assembleProductionRelease" ;;
+            *)
+              echo "::error::Invalid build_type: $BUILD_TYPE"
+              exit 1
+              ;;
+          esac
+
+          PUBLISH_MODE="${IN_PUBLISH_MODE:-artifact}"
+          if [ "$EVENT_NAME" = "push" ]; then
+            PUBLISH_MODE="artifact"
+          fi
+          case "$PUBLISH_MODE" in
+            artifact | prerelease | release) ;;
+            *)
+              echo "::error::Invalid publish_mode: $PUBLISH_MODE"
+              exit 1
+              ;;
+          esac
+
+          REQ_MODE="${IN_HORIZON_MODE:-auto}"
+          SIZE_OPT="${IN_HORIZON_SIZE_OPT:-$(prop size_opt)}"
+          SIZE_OPT="${SIZE_OPT:-s}"
+          case "$SIZE_OPT" in
+            s | z | off) ;;
+            *) SIZE_OPT="s" ;;
+          esac
+
+          NDK_VER="$(prop ndk)"
+          NDK_VER="${NDK_VER:-28.2.13676358}"
+          SRC_REPO="$(prop source_repo)"
+          COMMIT="$(prop commit | tr 'A-F' 'a-f' | tr -d '[:space:]')"
+
+          HSO="app/src/main/jniLibs/arm64-v8a/libhorizon_android.so"
+          BACKUP_GZ="backups/horizon/libhorizon_android.so.gz"
+          BACKUP_SHA="backups/horizon/libhorizon_android.so.sha256"
+          RESTORE_SH="scripts/restore-horizon-engine.sh"
+
+          LOCAL_BUNDLE=""
+          for cand in \
+            "horizon-engine-arm64-v8a.zip" \
+            "horizon-engine/horizon-engine-arm64-v8a.zip" \
+            "dist/horizon-engine-arm64-v8a.zip"; do
+            if [ -f "$cand" ]; then
+              LOCAL_BUNDLE="$cand"
+              break
+            fi
+          done
+
+          RESOLVED_MODE="missing"
+          BUILD_HORIZON="false"
+          HORIZON_TAG=""
+          NOTE=""
+
+          has_source_cfg() {
+            [ -n "$SRC_REPO" ] && [[ "$SRC_REPO" == https://* ]] && [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          }
+
+          case "$REQ_MODE" in
+            backup)
+              if [ -f "$BACKUP_GZ" ] && [ -f "$BACKUP_SHA" ] && [ -f "$RESTORE_SH" ]; then
+                RESOLVED_MODE="backup"
+                NOTE="Will restore and auto-package libhorizon_android.so from verified backup."
+              else
+                echo "::error::Backup requested, but $BACKUP_GZ, $BACKUP_SHA, or $RESTORE_SH is missing."
+                exit 1
+              fi
+              ;;
+            source)
+              if has_source_cfg && [ -f scripts/build-horizon-engine.sh ]; then
+                if HORIZON_TAG="$(bash scripts/build-horizon-engine.sh --print-tag 2>/dev/null)"; then
+                  RESOLVED_MODE="source"
+                  BUILD_HORIZON="true"
+                  NOTE="Will build and auto-package Horizon engine from source ($HORIZON_TAG, size_opt=$SIZE_OPT)."
+                else
+                  echo "::error::horizon-engine.properties configuration is invalid for --print-tag."
+                  exit 1
+                fi
+              else
+                echo "::error::source mode requested, but source_repo= (https://) or 40-hex commit= is missing in horizon-engine.properties."
+                exit 1
+              fi
+              ;;
+            auto)
+              HSO_VALID=false
+              if [ -s "$HSO" ]; then
+                HDR="$(od -An -v -tx1 -N20 "$HSO" | tr -d ' \n')"
+                if [ "${HDR:0:10}" = "7f454c4602" ] && [ "${HDR:10:2}" = "01" ] && [ "${HDR:36:4}" = "b700" ]; then
+                  HSO_VALID=true
+                else
+                  echo "::warning::$HSO exists but is not a valid ARM64 ELF; ignoring stale binary."
+                fi
+              fi
+              if [ "$HSO_VALID" = "true" ]; then
+                RESOLVED_MODE="bundled"
+                NOTE="Auto-detected valid ARM64 libhorizon_android.so in jniLibs; compacting and packaging into APK."
+              elif [ -n "$LOCAL_BUNDLE" ]; then
+                RESOLVED_MODE="bundle"
+                NOTE="Auto-detected local bundle $LOCAL_BUNDLE; installing and packaging into APK."
+              elif [ -f "$BACKUP_GZ" ] && [ -f "$BACKUP_SHA" ] && [ -f "$RESTORE_SH" ]; then
+                RESOLVED_MODE="backup"
+                NOTE="Auto-detected backup; restoring and packaging libhorizon_android.so into APK."
+              elif has_source_cfg && [ -f scripts/build-horizon-engine.sh ]; then
+                if HORIZON_TAG="$(bash scripts/build-horizon-engine.sh --print-tag 2>/dev/null)"; then
+                  RESOLVED_MODE="source"
+                  BUILD_HORIZON="true"
+                  NOTE="Auto-building Horizon engine from source ($HORIZON_TAG, size_opt=$SIZE_OPT)."
+                else
+                  RESOLVED_MODE="missing"
+                  NOTE="libhorizon_android.so not found; build proceeds without Horizon until supplied."
+                fi
+              else
+                RESOLVED_MODE="missing"
+                NOTE="libhorizon_android.so not present in jniLibs, bundle, backup, or source_repo; place it in app/src/main/jniLibs/arm64-v8a/ to auto-package."
+              fi
+              ;;
+            *)
+              echo "::error::Invalid horizon_mode: $REQ_MODE"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "version=$VER"
+            echo "build_type=$BUILD_TYPE"
+            echo "gradle_task=$GRADLE_TASK"
+            echo "horizon_mode=$RESOLVED_MODE"
+            echo "horizon_size_opt=$SIZE_OPT"
+            echo "build_horizon=$BUILD_HORIZON"
+            echo "publish_mode=$PUBLISH_MODE"
+            echo "ndk_version=$NDK_VER"
+            echo "horizon_tag=$HORIZON_TAG"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Build plan"
+            echo ""
+            echo "| Setting | Value |"
+            echo "| --- | --- |"
+            echo "| Version | \`$VER\` |"
+            echo "| Build type | \`$BUILD_TYPE\` (\`$GRADLE_TASK\`) |"
+            echo "| Horizon mode | \`$RESOLVED_MODE\` |"
+            echo "| Horizon size_opt | \`$SIZE_OPT\` |"
+            echo "| Build Horizon from source | \`$BUILD_HORIZON\` |"
+            echo "| Publish mode | \`$PUBLISH_MODE\` |"
+            echo "| NDK | \`$NDK_VER\` |"
+            echo ""
+            echo "> $NOTE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  horizon:
+    name: Build Horizon engine (source)
+    needs: prepare
+    if: needs.prepare.outputs.build_horizon == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    concurrency:
+      group: horizon-engine
+      cancel-in-progress: false
+    env:
+      HORIZON_TELEMETRY_URL: "off"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Prepare build disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v sudo >/dev/null 2>&1; then
+            for d in /usr/share/dotnet /opt/ghc /usr/local/share/boost; do
+              if [ -d "$d" ]; then sudo rm -rf "$d" || true; fi
+            done
+            sudo mkdir -p /mnt/horizon-engine
+            sudo chown "$USER" /mnt/horizon-engine
+          else
+            mkdir -p /mnt/horizon-engine
+          fi
+          df -h / /mnt
+
+      - name: Build and publish Horizon engine
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HORIZON_ENGINE_SIZE_OPT: ${{ needs.prepare.outputs.horizon_size_opt }}
+          HORIZON_ENGINE_ARM32: "off"
+          HORIZON_ENGINE_WORK: /mnt/horizon-engine
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build-horizon-engine.sh scripts/package-horizon-engine.sh
+          bash scripts/build-horizon-engine.sh --publish
+
+      - name: Check Horizon output bundles
+        id: outcheck
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          zips=(/mnt/horizon-engine/out/*.zip)
+          if [ "${#zips[@]}" -gt 0 ]; then
+            echo "has_outputs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_outputs=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload Horizon engine bundle
+        if: always() && steps.outcheck.outputs.has_outputs == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-engine-arm64-v8a
+          path: |
+            /mnt/horizon-engine/out/*.zip
+            /mnt/horizon-engine/out/*.sha256
+          compression-level: 9
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build:
+    name: Build & verify APK
+    needs: [prepare, horizon]
+    if: always() && needs.prepare.result == 'success' && (needs.horizon.result == 'success' || needs.horizon.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Ensure Android NDK is available
+        shell: bash
+        env:
+          REQ_NDK: ${{ needs.prepare.outputs.ndk_version }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          find_clang() {
+            local candidate
+            for candidate in \
+              "${ANDROID_NDK_HOME:-}" \
+              "${ANDROID_NDK_ROOT:-}" \
+              "${ANDROID_NDK_LATEST_HOME:-}" \
+              "$SDK_ROOT/ndk/$REQ_NDK" \
+              $(ls -1d "$SDK_ROOT/ndk/"* 2>/dev/null | sort -Vr || true); do
+              if [ -n "$candidate" ] && [ -x "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" ]; then
+                echo "$candidate"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          NDK_DIR="$(find_clang || true)"
+          if [ -z "$NDK_DIR" ]; then
+            echo "Installing Android NDK $REQ_NDK..."
+            yes 2>/dev/null | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$REQ_NDK" >/dev/null 2>&1 || true
+            NDK_DIR="$(find_clang || true)"
+          fi
+          if [ -z "$NDK_DIR" ]; then
+            echo "::error::Android NDK clang (aarch64-linux-android26-clang) not found."
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_STRIP=$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK_DIR"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Build and test libnovacraft_rust_mem.so & libnovacraft_rust_assets.so
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          NOVACRAFT_GITHUB_REPO: ${{ github.repository }}
+          NOVACRAFT_GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for s in \
+            scripts/build-rust-mem.sh \
+            scripts/build-rust-assets.sh \
+            scripts/build-horizon-engine.sh \
+            scripts/fetch-horizon-engine.sh \
+            scripts/package-horizon-engine.sh \
+            scripts/restore-horizon-engine.sh; do
+            if [ -f "$s" ]; then chmod +x "$s"; fi
+          done
+          bash scripts/build-rust-mem.sh --require --test --abis "${NOVACRAFT_ABIS:-arm64-v8a}"
+          bash scripts/build-rust-assets.sh --require --test --abis "${NOVACRAFT_ABIS:-arm64-v8a}" \
+            --github-repo "$NOVACRAFT_GITHUB_REPO" \
+            --github-sha "$NOVACRAFT_GITHUB_SHA"
+
+      - name: Prepare Horizon engine mode
+        shell: bash
+        env:
+          HORIZON_MODE: ${{ needs.prepare.outputs.horizon_mode }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$HORIZON_MODE" in
+            bundled)
+              echo "Using libhorizon_android.so bundled in jniLibs."
+              ;;
+            bundle)
+              for cand in \
+                "horizon-engine-arm64-v8a.zip" \
+                "horizon-engine/horizon-engine-arm64-v8a.zip" \
+                "dist/horizon-engine-arm64-v8a.zip"; do
+                if [ -f "$cand" ]; then
+                  bash scripts/fetch-horizon-engine.sh --bundle "$cand"
+                  break
+                fi
+              done
+              ;;
+            backup)
+              bash scripts/restore-horizon-engine.sh
+              ;;
+            source)
+              bash scripts/fetch-horizon-engine.sh --force
+              ;;
+            missing)
+              echo "Notice: libhorizon_android.so is not present yet; building APK cleanly without it."
+              ;;
+            *)
+              echo "::error::Unknown HORIZON_MODE: $HORIZON_MODE"
+              exit 1
+              ;;
+          esac
+          echo "HORIZON_ENGINE=off" >> "$GITHUB_ENV"
+
+      - name: Compact native libraries before packaging
+        shell: bash
+        env:
+          STRIP_BIN: ${{ env.ANDROID_NDK_STRIP }}
+        run: |
+          set -euo pipefail
+          if [ -z "${STRIP_BIN:-}" ] || [ ! -x "$STRIP_BIN" ]; then
+            echo "llvm-strip unavailable; skipping pre-strip."
+            exit 0
+          fi
+          JNI_DIR="app/src/main/jniLibs/arm64-v8a"
+          if [ ! -d "$JNI_DIR" ]; then exit 0; fi
+          BEFORE_TOTAL=0
+          AFTER_TOTAL=0
+          COUNT=0
+          shopt -s nullglob
+          for so in "$JNI_DIR"/*.so; do
+            B="$(wc -c < "$so" | tr -d '[:space:]')"
+            BEFORE_TOTAL=$((BEFORE_TOTAL + B))
+            "$STRIP_BIN" --strip-unneeded --remove-section=.comment "$so" >/dev/null 2>&1 || true
+            A="$(wc -c < "$so" | tr -d '[:space:]')"
+            AFTER_TOTAL=$((AFTER_TOTAL + A))
+            COUNT=$((COUNT + 1))
+          done
+          SAVED=$((BEFORE_TOTAL - AFTER_TOTAL))
+          SAVED_MIB="$(awk -v s="$SAVED" 'BEGIN { printf "%.2f", s / 1048576 }')"
+          AFTER_MIB="$(awk -v a="$AFTER_TOTAL" 'BEGIN { printf "%.2f", a / 1048576 }')"
+          echo "Compacted $COUNT native libraries: ${AFTER_MIB} MiB total (saved ${SAVED_MIB} MiB)."
+
+      - name: Build APK with Gradle
+        shell: bash
+        env:
+          GRADLE_TASK: ${{ needs.prepare.outputs.gradle_task }}
+          CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+          NOVACRAFT_KEYSTORE_PASSWORD: ${{ secrets.NOVACRAFT_KEYSTORE_PASSWORD }}
+          NOVACRAFT_BUILD_RUST_MEM: "off"
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew "$GRADLE_TASK" --no-daemon --parallel --build-cache --warning-mode=none
+
+      - name: Verify APK contents
+        id: verify
+        shell: bash
+        env:
+          BUILD_TYPE: ${{ needs.prepare.outputs.build_type }}
+          HORIZON_MODE: ${{ needs.prepare.outputs.horizon_mode }}
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          APK_DIR="app/build/outputs/apk/${BUILD_TYPE}"
+          [ -d "$APK_DIR" ] || { echo "::error::APK directory missing: $APK_DIR"; exit 1; }
+
+          APK_PATH="$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' | sort | head -n 1 || true)"
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH="$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | sort | head -n 1 || true)"
+          fi
+          [ -n "$APK_PATH" ] && [ -s "$APK_PATH" ] || { echo "::error::No APK found in $APK_DIR"; exit 1; }
+
+          unzip -tqq "$APK_PATH"
+          APK_BYTES="$(wc -c < "$APK_PATH" | tr -d '[:space:]')"
+          APK_MIB="$(awk -v b="$APK_BYTES" 'BEGIN { printf "%.2f", b / 1048576 }')"
+          APK_SHA="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+
+          ENTRIES="$(zipinfo -1 "$APK_PATH")"
+          MEM_OK="MISSING"
+          if grep -Fxq "lib/arm64-v8a/libnovacraft_rust_mem.so" <<< "$ENTRIES"; then MEM_OK="PRESENT"; fi
+          ASSETS_OK="MISSING"
+          if grep -Fxq "lib/arm64-v8a/libnovacraft_rust_assets.so" <<< "$ENTRIES"; then ASSETS_OK="PRESENT"; fi
+          HORIZON_OK="ABSENT"
+          if grep -Fxq "lib/arm64-v8a/libhorizon_android.so" <<< "$ENTRIES"; then HORIZON_OK="PRESENT"; fi
+          DATA_OK="ABSENT"
+          if grep -Fxq "assets/engine-data.zip" <<< "$ENTRIES"; then DATA_OK="PRESENT"; fi
+
+          if [ "$MEM_OK" != "PRESENT" ]; then
+            echo "::error::lib/arm64-v8a/libnovacraft_rust_mem.so missing from APK."
+            exit 1
+          fi
+          if [ "$ASSETS_OK" != "PRESENT" ]; then
+            echo "::error::lib/arm64-v8a/libnovacraft_rust_assets.so missing from APK."
+            exit 1
+          fi
+          if [ "$HORIZON_MODE" != "missing" ] && [ "$HORIZON_OK" != "PRESENT" ]; then
+            echo "::error::Expected libhorizon_android.so in APK (horizon_mode=$HORIZON_MODE), but it is missing."
+            exit 1
+          fi
+
+          HORIZON_COMP="n/a"
+          if [ "$HORIZON_OK" = "PRESENT" ]; then
+            HORIZON_COMP="$(unzip -lv "$APK_PATH" lib/arm64-v8a/libhorizon_android.so | awk '/lib\/arm64-v8a\/libhorizon_android\.so$/ { printf "%.2f MiB (raw %.2f MiB)", $3/1048576, $1/1048576 }')"
+          fi
+
+          OUT_NAME="NovaCraft-${VER}-${BUILD_TYPE}-arm64-v8a.apk"
+          mkdir -p dist-apk
+          cp "$APK_PATH" "dist-apk/${OUT_NAME}"
+          echo "$APK_SHA  $OUT_NAME" > "dist-apk/${OUT_NAME}.sha256"
+
+          echo "apk_path=dist-apk/${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_mib=${APK_MIB}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha=${APK_SHA}" >> "$GITHUB_OUTPUT"
+          echo "mem_ok=${MEM_OK}" >> "$GITHUB_OUTPUT"
+          echo "assets_ok=${ASSETS_OK}" >> "$GITHUB_OUTPUT"
+          echo "horizon_ok=${HORIZON_OK}" >> "$GITHUB_OUTPUT"
+          echo "horizon_comp=${HORIZON_COMP}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### APK verification"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| File | \`$OUT_NAME\` |"
+            echo "| Size | \`${APK_MIB} MiB\` (\`${APK_BYTES}\` bytes) |"
+            echo "| SHA-256 | \`$APK_SHA\` |"
+            echo "| \`libnovacraft_rust_mem.so\` | \`$MEM_OK\` |"
+            echo "| \`libnovacraft_rust_assets.so\` | \`$ASSETS_OK\` |"
+            echo "| \`libhorizon_android.so\` | \`$HORIZON_OK\` (\`${HORIZON_COMP}\`) |"
+            echo "| \`assets/engine-data.zip\` | \`$DATA_OK\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: novacraft-apk-${{ needs.prepare.outputs.build_type }}
+          path: dist-apk/*
+          compression-level: 6
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.publish_mode != 'artifact'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_MODE: ${{ needs.prepare.outputs.publish_mode }}
+          VER: ${{ needs.prepare.outputs.version }}
+          APK_PATH: ${{ steps.verify.outputs.apk_path }}
+          APK_NAME: ${{ steps.verify.outputs.apk_name }}
+          APK_MIB: ${{ steps.verify.outputs.apk_mib }}
+          APK_SHA: ${{ steps.verify.outputs.apk_sha }}
+          MEM_OK: ${{ steps.verify.outputs.mem_ok }}
+          ASSETS_OK: ${{ steps.verify.outputs.assets_ok }}
+          HORIZON_OK: ${{ steps.verify.outputs.horizon_ok }}
+          HORIZON_COMP: ${{ steps.verify.outputs.horizon_comp }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          NOTES="$(mktemp)"
+          trap 'rm -f "$NOTES"' EXIT
+
+          if [ "$PUBLISH_MODE" = "release" ]; then
+            TAG="v${VER}"
+            TITLE="NovaCraft ${TAG}"
+            NOTE_MODE="release"
+            EXTRA_ARGS=()
+          else
+            TAG="uji"
+            TITLE="Build Uji NovaCraft (${VER})"
+            NOTE_MODE="prerelease"
+            EXTRA_ARGS=(--prerelease)
+          fi
+
+          if [ -f scripts/generate-release-notes.sh ]; then
+            chmod +x scripts/generate-release-notes.sh
+            bash scripts/generate-release-notes.sh \
+              --tag "$TAG" \
+              --version "$VER" \
+              --mode "$NOTE_MODE" \
+              --repo "$REPO" \
+              --target-sha "$TARGET_SHA" \
+              --apk-name "$APK_NAME" \
+              --apk-mib "$APK_MIB" \
+              --apk-sha "$APK_SHA" \
+              --mem-status "$MEM_OK" \
+              --assets-status "$ASSETS_OK" \
+              --horizon-status "$HORIZON_OK" \
+              --horizon-detail "$HORIZON_COMP" \
+              --out "$NOTES"
+          else
+            {
+              echo "NovaCraft **${TAG}** (arm64-v8a) — \`${APK_MIB} MiB\`"
+              echo ""
+              echo "- SHA-256: \`${APK_SHA}\`"
+              echo "- \`libhorizon_android.so\`: \`${HORIZON_OK}\`"
+              echo "<!-- novacraft-auto-notes -->"
+            } > "$NOTES"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --cleanup-tag --yes >/dev/null
+          fi
+          gh release create "$TAG" "$APK_PATH" "${APK_PATH}.sha256" \
+            --target "$TARGET_SHA" \
+            --title "$TITLE" \
+            --notes-file "$NOTES" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

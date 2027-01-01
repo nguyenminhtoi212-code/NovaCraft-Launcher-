@@ -1,0 +1,11 @@
+[package]
+name = "novacraft_rust_assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency Rust core mirroring app/src/main/assets configs, runtime selection, and integrity verification without breaking Java artifacts"
+publish = false
+
+[lib]
+name = "novacraft_rust_assets"
+crate-type = ["cdylib", "rlib"]

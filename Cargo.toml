@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["rust/mem_saver", "rust/assets_core"]
+default-members = ["rust/mem_saver"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

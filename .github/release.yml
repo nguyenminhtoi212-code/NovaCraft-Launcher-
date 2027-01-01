@@ -1,0 +1,39 @@
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+      - duplicate
+      - invalid
+    authors:
+      - dependabot
+      - github-actions[bot]
+  categories:
+    - title: "✨ Tính năng mới"
+      labels:
+        - enhancement
+        - feature
+        - feat
+    - title: "🐛 Sửa lỗi"
+      labels:
+        - bug
+        - fix
+        - bugfix
+    - title: "⚡ Tối ưu & hiệu năng"
+      labels:
+        - performance
+        - perf
+        - optimization
+    - title: "🦀 Rust & Engine"
+      labels:
+        - rust
+        - engine
+        - horizon
+    - title: "🔧 CI/CD & Bảo trì"
+      labels:
+        - chore
+        - ci
+        - build
+        - refactor
+    - title: "📦 Thay đổi khác"
+      labels:
+        - "*"

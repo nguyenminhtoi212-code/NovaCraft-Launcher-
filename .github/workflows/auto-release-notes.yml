@@ -1,0 +1,136 @@
+name: Auto Release Notes Bot
+
+on:
+  release:
+    types: [published, created]
+  push:
+    tags:
+      - "v[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag Release cần tạo/cập nhật ghi chú (để trống = tag mới nhất)"
+        type: string
+        required: false
+        default: ""
+      force:
+        description: "Ghi đè ghi chú dù đã được bot tạo trước đó"
+        type: boolean
+        default: true
+      create_draft:
+        description: "Tạo Release nháp mới nếu tag chưa có Release trên GitHub"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-notes-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-notes:
+    name: Generate & publish release notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate and publish notes on GitHub
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          IN_TAG: ${{ inputs.tag }}
+          IN_FORCE: ${{ inputs.force }}
+          IN_CREATE_DRAFT: ${{ inputs.create_draft }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/generate-release-notes.sh
+
+          TAG=""
+          FORCE="false"
+          CREATE_DRAFT="false"
+          MODE="release"
+
+          case "$EVENT_NAME" in
+            release)
+              TAG="$RELEASE_TAG"
+              if [ "${RELEASE_PRERELEASE:-false}" = "true" ]; then MODE="prerelease"; fi
+              ;;
+            push)
+              TAG="$REF_NAME"
+              CREATE_DRAFT="true"
+              ;;
+            workflow_dispatch)
+              TAG="${IN_TAG:-}"
+              if [ "${IN_FORCE:-true}" = "true" ]; then FORCE="true"; fi
+              if [ "${IN_CREATE_DRAFT:-false}" = "true" ]; then CREATE_DRAFT="true"; fi
+              ;;
+          esac
+
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release list --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)"
+          fi
+          if [ -z "$TAG" ]; then
+            TAG="$(git tag --sort=-creatordate | grep -E '^v[0-9]' | head -n 1 || true)"
+          fi
+          if [ -z "$TAG" ]; then
+            if [ -f VERSION ]; then
+              TAG="v$(tr -d '[:space:]' < VERSION)"
+            else
+              TAG="v2.3.0"
+            fi
+          fi
+
+          if [ "$TAG" = "uji" ]; then MODE="prerelease"; fi
+
+          EXISTS="false"
+          EXISTING_BODY=""
+          if EXISTING_BODY="$(gh release view "$TAG" --json body --jq '.body' 2>/dev/null)"; then
+            EXISTS="true"
+            if [ "$FORCE" != "true" ] && grep -q "<!-- novacraft-auto-notes -->" <<< "$EXISTING_BODY"; then
+              echo "Release $TAG already contains bot-generated notes; skipping duplicate edit."
+              {
+                echo "### Release notes already up to date"
+                echo ""
+                echo "Tag \`$TAG\` already has auto-generated notes. Run manually with \`force=true\` to regenerate."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          NOTES="$(mktemp)"
+          trap 'rm -f "$NOTES"' EXIT
+
+          bash scripts/generate-release-notes.sh \
+            --tag "$TAG" \
+            --mode "$MODE" \
+            --repo "$REPO" \
+            --target-sha "$TARGET_SHA" \
+            --out "$NOTES"
+
+          if [ "$EXISTS" = "true" ]; then
+            gh release edit "$TAG" --notes-file "$NOTES" >/dev/null
+            ACTION_LABEL="Đã cập nhật ghi chú cho Release \`$TAG\`"
+          elif [ "$CREATE_DRAFT" = "true" ]; then
+            gh release create "$TAG" --draft --title "NovaCraft $TAG" --notes-file "$NOTES" >/dev/null
+            ACTION_LABEL="Đã tạo Release nháp mới \`$TAG\` kèm ghi chú"
+          else
+            ACTION_LABEL="Đã tạo bản xem trước ghi chú cho \`$TAG\` (chưa có Release trên GitHub)"
+          fi
+
+          {
+            echo "### ${ACTION_LABEL}"
+            echo ""
+            cat "$NOTES"
+          } >> "$GITHUB_STEP_SUMMARY"

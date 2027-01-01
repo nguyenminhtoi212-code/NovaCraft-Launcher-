@@ -1,0 +1,11 @@
+[package]
+name = "novacraft_rust_mem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight zero-dependency Rust memory guard, fast-boot JVM tuner, and download rate limiter for NovaCraft"
+publish = false
+
+[lib]
+name = "novacraft_rust_mem"
+crate-type = ["cdylib", "rlib"]

@@ -1,0 +1,35 @@
+# Cargo configuration for NovaCraft Rust workspace (Android multi-ABI).
+# Linker path is resolved dynamically by scripts/build-rust-mem.sh so this file
+# stays portable across GitHub Actions, Linux, macOS, and local NDK versions.
+
+[build]
+incremental = true
+
+[net]
+offline = false
+
+[target.aarch64-linux-android]
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,--as-needed",
+    "-C", "link-arg=-Wl,--gc-sections",
+]
+
+[target.x86_64-linux-android]
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,--as-needed",
+    "-C", "link-arg=-Wl,--gc-sections",
+]
+
+[target.armv7-linux-androideabi]
+rustflags = [
+    "-C", "link-arg=-Wl,--as-needed",
+    "-C", "link-arg=-Wl,--gc-sections",
+]
+
+[target.i686-linux-android]
+rustflags = [
+    "-C", "link-arg=-Wl,--as-needed",
+    "-C", "link-arg=-Wl,--gc-sections",
+]
